@@ -38,7 +38,7 @@ from modelscan.tools.picklescanner import (
     scan_pickle_bytes,
 )
 
-from modelscan.skip import SkipCategories
+from modelscan.skip import ModelScanSkipped, SkipCategories
 from modelscan.settings import DEFAULT_SETTINGS
 from modelscan.model import Model
 
@@ -468,6 +468,20 @@ def compare_results(resultList: List[Issue], expectedSet: Set[Issue]) -> None:
     for expected in expectedSet:
         assert expected in resultSet
     assert len(resultList) == len(expectedSet)
+
+
+def test_model_scan_skipped_str_includes_category_name() -> None:
+    skipped = ModelScanSkipped(
+        scan_name="PickleScan",
+        category=SkipCategories.SCAN_NOT_SUPPORTED,
+        message="Format not supported",
+        source="/tmp/model.bin",
+    )
+    result = str(skipped)
+    assert "SCAN_NOT_SUPPORTED" in result
+    assert "/tmp/model.bin" in result
+    assert "PickleScan" in result
+    assert "Format not supported" in result
 
 
 def test_scan_pickle_bytes() -> None:
