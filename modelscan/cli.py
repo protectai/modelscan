@@ -142,12 +142,12 @@ def scan(
 
     modelscan.generate_report()
 
-    # exit code 3 if no supported files were passed
-    if not modelscan.scanned:
-        return 3
     # exit code 2 if scan encountered errors
-    elif modelscan.errors:
+    if modelscan.errors:
         return 2
+    # exit code 3 if no supported files were passed
+    elif not modelscan.scanned:
+        return 3
     # exit code 1 if scan completed successfully and vulnerabilities were found
     elif modelscan.issues.all_issues:
         return 1
