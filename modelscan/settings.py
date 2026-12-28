@@ -18,6 +18,7 @@ class SupportedModelFormats:
     NUMPY = Property("NUMPY", "numpy")
     PYTORCH = Property("PYTORCH", "pytorch")
     PICKLE = Property("PICKLE", "pickle")
+    SAFETENSORS = Property("SAFETENSORS", "safetensors")
 
 
 DEFAULT_REPORTING_MODULES = {
@@ -71,6 +72,10 @@ DEFAULT_SETTINGS = {
             "enabled": True,
             "supported_extensions": [".bin", ".pt", ".pth", ".ckpt"],
         },
+        "modelscan.scanners.SafetensorsScan": {
+            "enabled": True,
+            "supported_extensions": [".safetensors"],
+        },
     },
     "middlewares": {
         "modelscan.middlewares.FormatViaExtensionMiddleware": {
@@ -88,6 +93,7 @@ DEFAULT_SETTINGS = {
                     ".dat",
                     ".data",
                 ],
+                SupportedModelFormats.SAFETENSORS: [".safetensors"],
             }
         }
     },
