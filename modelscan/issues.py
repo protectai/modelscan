@@ -20,6 +20,7 @@ class IssueSeverity(Enum):
 
 class IssueCode:
     UNSAFE_OPERATOR = Property("UNSAFE_OPERATOR", 1)
+    INVALID_MODEL_FORMAT = Property("INVALID_MODEL_FORMAT", 2)
 
 
 class IssueDetails(metaclass=abc.ABCMeta):
@@ -86,6 +87,8 @@ class Issue:
         issue_description = self.code.name
         if self.code.value == IssueCode.UNSAFE_OPERATOR.value:
             issue_description = "Unsafe operator"
+        elif self.code.value == IssueCode.INVALID_MODEL_FORMAT.value:
+            issue_description = "Invalid model format"
         else:
             logger.error("No issue description for issue code %s", self.code)
 
@@ -157,3 +160,39 @@ class OperatorIssueDetails(IssueDetails):
 
     def __repr__(self) -> str:
         return f"<OperatorIssueDetails(module={self.module}, operator={self.operator}, severity={self.severity.name}, source={str(self.source)})>"
+
+
+class SafetensorsIssueDetails(IssueDetails):
+    def __init__(
+        self,
+        reason: str,
+        severity: IssueSeverity,
+        source: Union[Path, str],
+        scanner: str = "",
+    ) -> None:
+        super().__init__(scanner)
+        self.reason = reason
+        # Issue.__eq__/__hash__ key on module/operator; keep them populated.
+        self.module = "safetensors"
+        self.operator = reason
+        self.source = source
+        self.severity = severity
+        self.scanner = scanner
+
+    def output_lines(self) -> List[str]:
+        return [
+            f"Description: Invalid safetensors file: {self.reason}",
+            f"Source: {str(self.source)}",
+        ]
+
+    def output_json(self) -> Dict[str, str]:
+        return {
+            "description": f"Invalid safetensors file: {self.reason}",
+            "reason": f"{self.reason}",
+            "source": f"{str(self.source)}",
+            "scanner": f"{self.scanner}",
+            "severity": f"{self.severity.name}",
+        }
+
+    def __repr__(self) -> str:
+        return f"<SafetensorsIssueDetails(reason={self.reason}, severity={self.severity.name}, source={str(self.source)})>"
