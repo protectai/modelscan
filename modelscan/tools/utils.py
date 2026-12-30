@@ -81,6 +81,25 @@ def _is_zipfile(source: Union[Path, str], data: Optional[IO[bytes]] = None) -> b
     return read_bytes == local_header_magic_number
 
 
+def _is_gzipfile(source: Union[Path, str], data: Optional[IO[bytes]] = None) -> bool:
+    # Gzip members start with the magic bytes 1f 8b (RFC 1952). Like
+    # _is_zipfile, only check the start of the stream and restore its
+    # position so callers can keep reading from it.
+    if not data:
+        data = open(source, "rb")
+        file = True
+    else:
+        file = False
+
+    start = data.tell()
+    magic = data.read(2)
+    data.seek(start)
+    if file:
+        data.close()
+
+    return magic == b"\x1f\x8b"
+
+
 def get_magic_number(data: IO[bytes]) -> Optional[int]:
     try:
         for opcode, args, _pos in genops(data):
