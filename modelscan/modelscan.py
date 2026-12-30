@@ -1,5 +1,8 @@
+import gzip
+import io
 import logging
 import importlib
+import zlib
 
 from modelscan.settings import DEFAULT_SETTINGS
 
@@ -19,11 +22,18 @@ from modelscan.skip import ModelScanSkipped, SkipCategories
 from modelscan.issues import Issues, IssueSeverity
 from modelscan.scanners.scan import ScanBase
 from modelscan._version import __version__
-from modelscan.tools.utils import _is_zipfile
+from modelscan.tools.utils import _is_gzipfile, _is_zipfile
 from modelscan.model import Model
 from modelscan.middlewares.middleware import MiddlewarePipeline, MiddlewareImportError
 
 logger = logging.getLogger("modelscan")
+
+# Containers (zip/gzip) may wrap other containers, e.g. a gzipped zip-format
+# PyTorch model or a gzipped pickle inside a zip. Bound how many layers are
+# peeled and how large a decompressed gzip member may grow, so a crafted
+# nested/gzip-bomb file cannot make the scanner loop or exhaust memory.
+_MAX_CONTAINER_DEPTH = 3
+_MAX_GZIP_DECOMPRESSED_SIZE = 2 * 1024 * 1024 * 1024  # 2 GiB
 
 
 class ModelScan:
@@ -90,40 +100,105 @@ class ModelScan:
         for file in files:
             with Model(file) as model:
                 yield model
+                yield from self._expand_container(model)
 
-                if not _is_zipfile(file, model.get_stream()):
-                    continue
+    def _expand_container(
+        self, model: Model, depth: int = 0
+    ) -> Generator[Model, None, None]:
+        """Yield the model(s) contained in a zip or gzip container.
 
-                try:
-                    with zipfile.ZipFile(model.get_stream(), "r") as zip:
-                        file_names = zip.namelist()
-                        for file_name in file_names:
-                            with zip.open(file_name, "r") as file_io:
-                                file_name = f"{model.get_source()}:{file_name}"
-                                if _is_zipfile(file_name, data=file_io):
-                                    self._errors.append(
-                                        NestedZipError(
-                                            "ModelScan does not support nested zip files.",
-                                            Path(file_name),
-                                        )
-                                    )
-                                    continue
+        Detection is by magic bytes, not filename suffix, so a gzipped
+        model is scanned whatever it is called. The contained model keeps
+        the inner filename (``model.pkl.gz`` yields ``model.pkl.gz:model.pkl``,
+        mirroring the existing zip naming), so format detection by extension
+        and the existing scanners work unchanged for every inner format --
+        pickle, PyTorch, Keras/H5, NumPy, SavedModel, or a zip container.
+        """
+        if depth >= _MAX_CONTAINER_DEPTH:
+            return
 
-                                yield Model(file_name, file_io)
-                except (zipfile.BadZipFile, RuntimeError) as e:
-                    logger.debug(
-                        "Skipping zip file %s, due to error",
-                        str(model.get_source()),
-                        exc_info=True,
-                    )
-                    self._skipped.append(
-                        ModelScanSkipped(
-                            "ModelScan",
-                            SkipCategories.BAD_ZIP,
-                            f"Skipping zip file due to error: {e}",
-                            str(model.get_source()),
+        if _is_gzipfile(model.get_source(), model.get_stream()):
+            yield from self._expand_gzip(model, depth)
+            return
+
+        if not _is_zipfile(model.get_source(), model.get_stream()):
+            return
+
+        try:
+            with zipfile.ZipFile(model.get_stream(), "r") as zip:
+                for file_name in zip.namelist():
+                    with zip.open(file_name, "r") as file_io:
+                        member_name = f"{model.get_source()}:{file_name}"
+                        if _is_zipfile(member_name, data=file_io):
+                            self._errors.append(
+                                NestedZipError(
+                                    "ModelScan does not support nested zip files.",
+                                    Path(member_name),
+                                )
+                            )
+                            continue
+
+                        member = Model(member_name, file_io)
+                        yield member
+                        # A zip member may itself be gzipped.
+                        yield from self._expand_container(member, depth + 1)
+        except (zipfile.BadZipFile, RuntimeError) as e:
+            logger.debug(
+                "Skipping zip file %s, due to error",
+                str(model.get_source()),
+                exc_info=True,
+            )
+            self._skipped.append(
+                ModelScanSkipped(
+                    "ModelScan",
+                    SkipCategories.BAD_ZIP,
+                    f"Skipping zip file due to error: {e}",
+                    str(model.get_source()),
+                )
+            )
+
+    def _expand_gzip(self, model: Model, depth: int) -> Generator[Model, None, None]:
+        try:
+            decompressed = io.BytesIO()
+            with gzip.GzipFile(fileobj=model.get_stream()) as gzip_file:
+                while True:
+                    chunk = gzip_file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    if decompressed.tell() + len(chunk) > _MAX_GZIP_DECOMPRESSED_SIZE:
+                        raise ValueError(
+                            "decompressed size exceeds "
+                            f"{_MAX_GZIP_DECOMPRESSED_SIZE} bytes"
                         )
-                    )
+                    decompressed.write(chunk)
+        except (OSError, EOFError, zlib.error, ValueError) as e:
+            logger.debug(
+                "Skipping gzip file %s, due to error",
+                str(model.get_source()),
+                exc_info=True,
+            )
+            self._skipped.append(
+                ModelScanSkipped(
+                    "ModelScan",
+                    SkipCategories.BAD_GZIP,
+                    f"Skipping gzip file due to error: {e}",
+                    str(model.get_source()),
+                )
+            )
+            return
+
+        decompressed.seek(0)
+        # The source may already be a container path such as
+        # "bundle.zip:evil.pkl.gz"; the inner model is named for the
+        # innermost file only.
+        inner_name = Path(str(model.get_source()).rsplit(":", 1)[-1]).name
+        if inner_name.lower().endswith(".gz"):
+            inner_name = inner_name[:-3]
+        inner = Model(f"{model.get_source()}:{inner_name}", decompressed)
+        yield inner
+        # The decompressed model may itself be a zip (e.g. a zip-format
+        # PyTorch/Keras model) or another gzip layer.
+        yield from self._expand_container(inner, depth + 1)
 
     def scan(
         self,
@@ -145,20 +220,21 @@ class ModelScan:
             all_paths.append(model.get_source())
 
         if self._skipped:
-            all_skipped_paths = [skipped.source for skipped in self._skipped]
-            for path in all_paths:
-                main_file_path = str(path).split(":")[0]
-
-                if main_file_path == str(path):
-                    continue
-
-                # If main container is skipped, we only add its content to skipped but not the file itself
-                if main_file_path in all_skipped_paths:
-                    self._skipped = [
-                        item for item in self._skipped if item.source != main_file_path
-                    ]
-
-                    continue
+            all_path_strs = [str(path) for path in all_paths]
+            # A container (zip/gzip) is not itself scannable, so it is
+            # recorded as SCAN_NOT_SUPPORTED before its contents are
+            # yielded. Once contents exist, only report the contents,
+            # not the container -- at any nesting level.
+            self._skipped = [
+                item
+                for item in self._skipped
+                if not (
+                    item.category.name == SkipCategories.SCAN_NOT_SUPPORTED.name
+                    and any(
+                        path.startswith(f"{item.source}:") for path in all_path_strs
+                    )
+                )
+            ]
 
         return self._generate_results()
 
@@ -304,6 +380,13 @@ class ModelScan:
         # Determines whether a file path is compatible with any of the available scanners
         if Path(path).suffix in self._settings["supported_zip_extensions"]:
             return True
+        # A gzipped model is compatible when the model inside it is,
+        # e.g. "model.pkl.gz" or "model.zip.gz" (but not a bare "model.gz",
+        # whose inner format is unknown from the name alone).
+        gzip_extensions = self._settings.get("supported_gzip_extensions", [".gz"])
+        if Path(path).suffix in gzip_extensions:
+            inner_path = path[: -len(Path(path).suffix)]
+            return bool(inner_path) and self.is_compatible(inner_path)
         for scanner_path, scanner_settings in self._settings["scanners"].items():
             if (
                 "supported_extensions" in scanner_settings.keys()

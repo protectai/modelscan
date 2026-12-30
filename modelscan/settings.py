@@ -28,6 +28,7 @@ DEFAULT_REPORTING_MODULES = {
 DEFAULT_SETTINGS = {
     "modelscan_version": __version__,
     "supported_zip_extensions": [".zip", ".npz"],
+    "supported_gzip_extensions": [".gz"],
     "scanners": {
         "modelscan.scanners.H5LambdaDetectScan": {
             "enabled": True,
